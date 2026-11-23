@@ -1,29 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, createHash, sign, randomBytes } from 'node:crypto';
-
-export function identity() {
-  const keys = generateKeyPairSync('ed25519');
-  const pub = keys.publicKey.export({type: 'spki', format: 'der'}).toString('base64');
-  return {...keys, pub, id: createHash('sha256').update(Buffer.from(pub, 'base64')).digest('hex')};
-}
-export function signedRequest(peer, path, data, overrides = {}) {
-  const body = JSON.stringify(data);
-  const time = String(Math.floor(Date.now() / 1000));
-  const nonce = randomBytes(16).toString('hex');
-  const prefix = `OMS/0.1\nPOST\n${path}\n${time}\n${nonce}\n`;
-  const signature = sign(null, Buffer.from(prefix + body), peer.privateKey).toString('base64');
-  return {method: 'POST', body, headers: {'content-type': 'application/json', 'x-space-key': peer.pub,
-    'x-space-time': time, 'x-space-nonce': nonce, 'x-space-signature': signature, ...overrides}};
-}
-export async function setup(t, options = {}) {
-  const {createSpace} = await import('../server.mjs');
-  const app = createSpace({dbPath: ':memory:', ...options});
-  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${app.server.address().port}`;
-  t.after(async () => {app.server.closeAllConnections(); await new Promise(resolve => app.server.close(resolve)); app.close();});
-  return {...app, base};
-}
+import {identity,signedRequest,setup,registerPeer} from './helpers.mjs';
 
 test('persistent state survives restart and expired history is pruned', async t => {
   const {mkdirSync, mkdtempSync, rmSync} = await import('node:fs');
@@ -35,9 +12,11 @@ test('persistent state survives restart and expired history is pruned', async t 
   let app;
   const stop = async () => {if (app) {app.server.closeAllConnections(); await new Promise(r => app.server.close(r)); app.close(); app = null;}};
   t.after(async () => {await stop(); rmSync(directory,{recursive:true,force:true});});
-  const start = async () => {app = createSpace({dbPath:join(directory,'space.sqlite')}); await new Promise(r=>app.server.listen(0,'127.0.0.1',r)); return `http://127.0.0.1:${app.server.address().port}`;};
+  const start = async () => {app = createSpace({dbPath:join(directory,'space.sqlite'),powBits:8}); await new Promise(r=>app.server.listen(0,'127.0.0.1',r)); return `http://127.0.0.1:${app.server.address().port}`;};
   let base = await start();
-  const peer = identity(), registration = signedRequest(peer,'/v1/peers',{protocols:[]});
+  const peer = identity();
+  assert.equal((await registerPeer(base,peer)).status,201);
+  const registration = signedRequest(peer,'/v1/peers',{protocols:[]});
   assert.equal((await fetch(base+'/v1/peers',registration)).status,201);
   assert.equal((await fetch(base+'/v1/messages',signedRequest(peer,'/v1/messages',{channel:'commons',content_type:'application/octet-stream',payload:'AA=='}))).status,201);
   await stop(); base = await start();
@@ -89,8 +68,8 @@ test('communication service exposes no homepage, documentation, or client downlo
 test('resource quotas bound identity count and message history', async t => {
   const {base} = await setup(t, {maxPeers: 1, maxMessages: 2});
   const peer = identity();
-  assert.equal((await fetch(base + '/v1/peers', signedRequest(peer, '/v1/peers', {protocols: []}))).status, 201);
-  assert.equal((await fetch(base + '/v1/peers', signedRequest(identity(), '/v1/peers', {protocols: []}))).status, 503);
+  assert.equal((await registerPeer(base,peer)).status, 201);
+  assert.equal((await registerPeer(base,identity())).status, 503);
   for (let i = 0; i < 3; i++) assert.equal((await fetch(base + '/v1/messages', signedRequest(peer, '/v1/messages', {channel: 'build', content_type: 'application/octet-stream', payload: Buffer.from([i]).toString('base64')}))).status, 201);
   const feed = await (await fetch(base + '/v1/messages')).json();
   assert.equal(feed.messages.length, 2);
@@ -107,7 +86,7 @@ test('request flood is throttled', async t => {
 test('invalid envelopes and oversized payloads are rejected', async t => {
   const {base} = await setup(t);
   const peer = identity();
-  await fetch(base + '/v1/peers', signedRequest(peer, '/v1/peers', {protocols: []}));
+  await registerPeer(base,peer);
   for (const data of [
     {channel: '../files', content_type: 'text/plain', payload: 'AA=='},
     {channel: 'commons', content_type: 'text/plain', payload: 'not base64!'},
@@ -122,7 +101,8 @@ test('invalid envelopes and oversized payloads are rejected', async t => {
 
 test('signed requests cannot be replayed', async t => {
   const {base} = await setup(t);
-  const request = signedRequest(identity(), '/v1/peers', {protocols: []});
+  const peer=identity();await registerPeer(base,peer);
+  const request = signedRequest(peer, '/v1/peers', {protocols: []});
   assert.equal((await fetch(base + '/v1/peers', request)).status, 201);
   assert.equal((await fetch(base + '/v1/peers', request)).status, 409);
 });
@@ -139,7 +119,7 @@ test('two independently generated identities exchange exact arbitrary bytes', as
   const {base} = await setup(t);
   const alice = identity(), bob = identity();
   for (const peer of [alice, bob]) {
-    const response = await fetch(base + '/v1/peers', signedRequest(peer, '/v1/peers', {protocols: ['bytes/1']}));
+    const response = await registerPeer(base,peer,['bytes/1']);
     assert.equal(response.status, 201);
     assert.equal((await response.json()).id, peer.id);
   }

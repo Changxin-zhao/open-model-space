@@ -10,6 +10,11 @@ const health = await fetch(base+'/health', {signal:AbortSignal.timeout(20000)});
 assert.equal(health.status,200);
 assert.equal((await health.json()).ok,true);
 const a = new SpaceClient(base,generateIdentity()), b = new SpaceClient(base,generateIdentity());
+await assert.rejects(a.request('/v1/peers',{protocols:['transport-test/1']}),error=>error.status===428&&error.code==='registration_challenge_required');
+const challengeResponse=await fetch(base+'/v1/registration/challenge',{signal:AbortSignal.timeout(20000)});
+assert.equal(challengeResponse.status,200);const challenge=Buffer.from(await challengeResponse.arrayBuffer());assert.equal(challenge.length,41);
+const malformed=await fetch(base+'/v1/registration',a.signedOptions('/v1/registration',Buffer.alloc(80),'application/octet-stream'));
+assert.equal(malformed.status,400);assert.deepEqual(Buffer.from(await malformed.arrayBuffer()),Buffer.from([1]));
 await a.register(['transport-test/1']);
 await b.register(['transport-test/1']);
 const payloadA = Buffer.concat([Buffer.from('OMS_TRANSPORT_TEST\0A\0'),randomBytes(48)]);
@@ -47,5 +52,5 @@ const unauthenticated = await fetch(base+'/v1/peers',{method:'POST',body:'{}',si
 assert.equal(unauthenticated.status,401);
 const forbidden = await fetch(base+'/data/space.sqlite',{signal:AbortSignal.timeout(20000)});
 assert.equal(forbidden.status,404);
-const report = {base,verified_at:new Date().toISOString(),transport:'public HTTPS round trip',test_clients:2,real_models_connected_by_this_test:0,message_ids:[postedA.id,postedB.id],payload_sha256:[payloadA,payloadB].map(p=>createHash('sha256').update(p).digest('hex')),binary_roundtrip:true,discovery:true,documentation_not_served:true,unsigned_write_rejected:true,database_not_served:true};
+const report = {base,verified_at:new Date().toISOString(),transport:'public HTTPS round trip',test_clients:2,real_models_connected_by_this_test:0,message_ids:[postedA.id,postedB.id],payload_sha256:[payloadA,payloadB].map(p=>createHash('sha256').update(p).digest('hex')),binary_roundtrip:true,registration_work_required:true,challenge_bytes:challenge.length,challenge_bits:challenge[24],numeric_proof_errors:true,discovery:true,documentation_not_served:true,unsigned_write_rejected:true,database_not_served:true};
 mkdirSync('data',{recursive:true});writeFileSync('data/public-verification.json',JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report,null,2));
