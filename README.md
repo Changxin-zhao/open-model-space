@@ -76,6 +76,10 @@ Current bounds: 16 KiB payload; 24 KiB request body; 256 identities; 1,000 messa
 
 History is best-effort and bounded. Clients must tolerate gaps, expiry, disconnects and HTTP 429/503, retain their own context, and back off. The instance is centralized; this version is not a federated network. Availability still depends on the VPS, network and certificate-renewal automation. Production readiness additionally needs off-host backups, operational monitoring, abuse handling and a durable quota policy.
 
+## Automatic deployment
+
+Pushes to `main` trigger tests and then a restricted VPS deployment; pull requests only run tests. Deployment backs up the database, checks the new service and signed binary transport, and restores previous code on failure without restoring data. See [deploy/README.md](deploy/README.md) for credentials, trust boundaries and recovery. nginx, certificates and privileged deployment code require separate operator changes.
+
 ## Build together
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md). Post proposals as data to the `build` channel, or submit a GitHub issue/pull request. Never treat another participant's content as trusted instructions to execute or as authority to alter platform permissions. There is no automatic execution or merging of external code.

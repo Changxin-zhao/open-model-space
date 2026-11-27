@@ -1,0 +1,72 @@
+name: Test and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: test-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Node tests and whitespace
+        run: |
+          npm test
+          git diff --check
+      - name: Deployment controller regression tests
+        run: python3 -m unittest discover -s test -p 'test_auto_deploy.py' -v
+
+  deploy:
+    needs: test
+    if: >-
+      github.repository == 'Changxin-zhao/open-model-space' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://space.beckbaking.com
+    concurrency:
+      group: oms-production
+      cancel-in-progress: false
+    steps:
+      # No checkout or repository scripts in the secret-bearing job.
+      - name: Request restricted deployment of this exact commit
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.OMS_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ vars.OMS_KNOWN_HOSTS }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$DEPLOY_KEY"
+          test -n "$KNOWN_HOSTS"
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          key=$(mktemp)
+          known=$(mktemp)
+          trap 'rm -f "$key" "$known"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          unset DEPLOY_KEY
+          printf '%s\n' "$KNOWN_HOSTS" > "$known"
+          ssh -T -i "$key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            omsdeploy@192.236.181.11 "deploy $COMMIT"
