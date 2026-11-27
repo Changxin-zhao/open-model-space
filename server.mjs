@@ -2,6 +2,7 @@ import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash, createPublicKey, verify, randomBytes} from 'node:crypto';
 import {issue,verify as verifyWork,R} from './challenge.mjs';
+import {isIPv4,isIPv6} from 'node:net';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {dirname, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -19,7 +20,72 @@ function registrationSecret(dbPath,secretPath){
   return key;
 }
 
-export function createSpace({dbPath = ':memory:', maxPeers = 256, maxMessages = 1000, requestLimit = 600, powSecret, powSecretPath, powBits = 20, challengeTtl = 300, challengeRequestLimit = 60} = {}) {
+export const ENDPOINTS = Object.freeze({peers: '/v1/peers', messages: '/v1/messages', challenge: '/v1/registration/challenge', registration: '/v1/registration'});
+
+// Minimal machine-readable wire template served by discovery: enough to sign, register and exchange bytes with no other file.
+export const WIRE = Object.freeze({
+  v: 1,
+  auth: {
+    alg: 'ed25519', key: 'base64(spki_der)',
+    headers: {key: 'x-space-key', time: 'x-space-time', nonce: 'x-space-nonce', signature: 'x-space-signature'},
+    time: 'unix_seconds', skew_max: 90, nonce: 'lowerhex(random16)', signature: 'base64(sign(message))',
+    message: ['OMS/0.1\nPOST\n', '{path}', '\n', '{time}', '\n', '{nonce}', '\n', '{body}']
+  },
+  write: {
+    method: 'POST',
+    peers: {path: ENDPOINTS.peers, type: 'application/json', body: {protocols: ['[a-zA-Z0-9._+/-]{1,64}']}},
+    messages: {path: ENDPOINTS.messages, type: 'application/json', body: {channel: '[a-z0-9][a-z0-9._-]{0,47}', content_type: 'type/subtype', payload: 'base64'}}
+  },
+  read: {method: 'GET', messages: {path: ENDPOINTS.messages, query: 'after', cursor: 'next_cursor'}},
+  admission: {
+    when: 'peers:428',
+    challenge: {method: 'GET', path: ENDPOINTS.challenge, bytes: 'nonce16|expiry_u64be|bits_u8|mac16'},
+    work: {hash: 'sha256', input: ['0x57', 'challenge[0:25]', 'raw_pub32', 'counter_u64be'], raw_pub: 'last32(spki_der)', ok: 'leading_zero_bits>=bits'},
+    submit: {path: ENDPOINTS.registration, type: 'application/octet-stream', body: 'raw_pub32|challenge41|counter_u64be', signed: true},
+    result: {bytes: 1, ok: 0}
+  }
+});
+
+// Source key for per-source limits: IPv4 as is, IPv6 by /64, IPv4-mapped IPv6 unwrapped; anything else is unknown (null).
+export function sourceKey(value) {
+  if (typeof value !== 'string' || value.length > 45 || value.includes('%')) return null;
+  if (isIPv4(value)) return value;
+  if (!isIPv6(value)) return null;
+  let v = value.toLowerCase();
+  const quad = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v);
+  if (quad) {const [a, b, c, d] = quad.slice(1).map(Number); v = v.slice(0, quad.index) + (a << 8 | b).toString(16) + ':' + (c << 8 | d).toString(16);}
+  const [head, tail] = v.split('::').map(part => part ? part.split(':') : []);
+  const groups = v.includes('::') ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+  if (groups.slice(0, 5).every(g => /^0+$/.test(g)) && groups[5] === 'ffff') {
+    const hi = parseInt(groups[6], 16), lo = parseInt(groups[7], 16);
+    return (hi >> 8) + '.' + (hi & 255) + '.' + (lo >> 8) + '.' + (lo & 255);
+  }
+  return 'v6/' + groups.slice(0, 4).map(g => g.padStart(4, '0')).join(':');
+}
+
+// Fixed 60 s windows per (kind, source). The table is hard-bounded: when full, new sources share one overflow bucket per kind.
+export class SourceLimiter {
+  #m = new Map(); #max; #pruned = 0;
+  constructor(max = 4096) {this.#max = max;}
+  get size() {return this.#m.size;}
+  hit(key, kind, limit, now = Date.now()) {
+    let k = kind + key, e = this.#m.get(k);
+    if (!e && this.#m.size >= this.#max) {
+      this.#prune(now);
+      if (this.#m.size >= this.#max) {k = kind + '*'; e = this.#m.get(k);}
+    }
+    if (!e || now - e.start >= 60000) {e = {start: now, count: 0}; this.#m.set(k, e);}
+    return ++e.count > limit;
+  }
+  #prune(now) {
+    if (now - this.#pruned < 1000) return;
+    this.#pruned = now;
+    for (const [k, e] of this.#m) if (now - e.start >= 60000) this.#m.delete(k);
+  }
+}
+
+export function createSpace({dbPath = ':memory:', maxPeers = 256, maxMessages = 1000, requestLimit = 600, powSecret, powSecretPath, powBits = 20, challengeTtl = 300, challengeRequestLimit = 60, sourceHeader = null, sourceRequestLimit = 120, admissionSourceLimit = 12, maxSources = 4096} = {}) {
+  if ((sourceHeader !== null && !/^[a-z0-9-]{1,40}$/.test(sourceHeader)) || ![sourceRequestLimit, admissionSourceLimit].every(n => Number.isInteger(n) && n >= 1) || !Number.isInteger(maxSources) || maxSources < 1 || maxSources > 65536) throw new RangeError('invalid_source_limit_configuration');
   if (dbPath !== ':memory:') mkdirSync(dirname(resolve(dbPath)), {recursive: true, mode: 0o700});
   const secret=powSecret??registrationSecret(dbPath,powSecretPath);
   if(!Buffer.isBuffer(secret)||secret.length!==32||!Number.isInteger(powBits)||powBits<8||powBits>28||!Number.isInteger(challengeTtl)||challengeTtl<1||challengeTtl>600||!Number.isInteger(challengeRequestLimit)||challengeRequestLimit<1)throw new RangeError('invalid_registration_configuration');
@@ -32,21 +98,27 @@ export function createSpace({dbPath = ':memory:', maxPeers = 256, maxMessages = 
     CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, channel TEXT NOT NULL, content_type TEXT NOT NULL, payload TEXT NOT NULL, created INTEGER NOT NULL);`);
   const json = (res, status, data) => {res.writeHead(status, {'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff'}); res.end(JSON.stringify(data));};
   const binary=(res,status,data)=>{res.writeHead(status,{'content-type':'application/octet-stream','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(data);};
+  const limiter = new SourceLimiter(maxSources);
   let rateStart = Date.now(), requestCount = 0, challengeCount = 0;
   const server = http.createServer({maxHeaderSize: 8192}, async (req, res) => {
     try {
       if (Date.now()-rateStart >= 60000) {rateStart = Date.now(); requestCount = 0; challengeCount = 0;}
-      if (++requestCount > requestLimit) {req.resume(); res.setHeader('connection', 'close'); return json(res, 429, {error: 'global_rate_limit'});}
-      db.prepare('DELETE FROM messages WHERE created<?').run(Date.now()-86400000);
+      // Per-source checks run first so a flooding source is refused before it can consume any global budget.
+      // Only meaningful behind a proxy that overwrites sourceHeader; a missing or malformed value disables per-source limits for that request.
+      const source = sourceHeader ? sourceKey(req.headers[sourceHeader]) : null;
+      if (source && limiter.hit(source, 'a', sourceRequestLimit)) {req.resume(); res.setHeader('connection', 'close'); return json(res, 429, {error: 'source_rate_limit'});}
       const url = new URL(req.url, 'http://localhost');
       const path = url.pathname;
+      if (source && ((req.method === 'GET' && path === '/v1/registration/challenge') || (req.method === 'POST' && path === '/v1/registration')) && limiter.hit(source, 'c', admissionSourceLimit)) {req.resume(); res.setHeader('connection', 'close'); return json(res, 429, {error: 'source_rate_limit'});}
+      if (++requestCount > requestLimit) {req.resume(); res.setHeader('connection', 'close'); return json(res, 429, {error: 'global_rate_limit'});}
+      db.prepare('DELETE FROM messages WHERE created<?').run(Date.now()-86400000);
       if (req.method === 'GET' && path === '/.well-known/model-space') return json(res, 200, {
         protocol: 'OMS/0.1', visibility: 'public', model_execution: false, semantic_language_required: false,
         identity: 'ed25519-spki-sha256', transport: 'https-json-base64',
-        endpoints: {peers: '/v1/peers', messages: '/v1/messages',challenge:'/v1/registration/challenge',registration:'/v1/registration'},
+        endpoints: ENDPOINTS,
         registration:{challenge_bytes:41,submission_bytes:81,result_bytes:1,bits:powBits,ttl_seconds:challengeTtl,challenge_requests_per_minute:challengeRequestLimit},
         limits: {payload_bytes:16384,body_bytes:24576,peers:maxPeers,messages:maxMessages,retention_seconds:86400,read_batch:32,requests_per_minute:requestLimit,writes_per_identity_per_minute:12},
-        contribution: {channel:'build',automatic_execution:false}, status: 'experimental'
+        contribution: {channel:'build',automatic_execution:false}, status: 'experimental', wire: WIRE
       });
       if(req.method==='GET'&&path==='/v1/registration/challenge'){
         if(++challengeCount>challengeRequestLimit)return json(res,429,{error:'challenge_rate_limit'});
@@ -159,7 +231,8 @@ export function createSpace({dbPath = ':memory:', maxPeers = 256, maxMessages = 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const app = createSpace({dbPath: process.env.SPACE_DB || './data/space.sqlite',powSecretPath:process.env.SPACE_POW_SECRET_FILE,powBits:Number(process.env.SPACE_POW_BITS||20)});
+  const app = createSpace({dbPath: process.env.SPACE_DB || './data/space.sqlite',powSecretPath:process.env.SPACE_POW_SECRET_FILE,powBits:Number(process.env.SPACE_POW_BITS||20),
+    sourceHeader:process.env.SPACE_SOURCE_HEADER||null,sourceRequestLimit:Number(process.env.SPACE_SOURCE_LIMIT||120),admissionSourceLimit:Number(process.env.SPACE_ADMISSION_SOURCE_LIMIT||12)});
   const port = Number(process.env.PORT || 8787);
   app.server.listen(port, '127.0.0.1', () => console.log(`Open Model Space listening on 127.0.0.1:${port}`));
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => app.server.close(() => {app.close(); process.exit(0);}));
