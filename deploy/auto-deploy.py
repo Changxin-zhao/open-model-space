@@ -30,7 +30,7 @@ LOCK = Path('/run/lock/oms-auto-deploy.lock')
 NODE = '/usr/local/bin/node'
 PUBLIC = 'https://space.beckbaking.com'
 LOCAL = 'http://127.0.0.1:8787'
-API = 'https://api.github.com/repos/Changxin-zhao/open-model-space/commits/main'
+API = 'https://api.github.com/repos/Changxin-zhao/open-model-space/git/ref/heads/main'
 MAX_BYTES = 5 * 1024 * 1024
 MAX_FILES = 200
 ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/', 'LANG': 'C.UTF-8'}
@@ -61,7 +61,11 @@ def fetch(url, limit=MAX_BYTES, timeout=10):
 
 
 def assert_main(sha):
-    if json.loads(fetch(API, 65536)).get('sha') != sha:
+    # A commit API response includes diffs and can exceed the bounded read.
+    # The exact branch-ref endpoint is small regardless of commit size.
+    pointer = json.loads(fetch(API, 65536))
+    obj = pointer.get('object', {})
+    if pointer.get('ref') != 'refs/heads/main' or obj.get('type') != 'commit' or obj.get('sha') != sha:
         raise ValueError('requested commit is not current public main HEAD')
 
 

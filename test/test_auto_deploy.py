@@ -51,6 +51,23 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'HEAD'):
                 d.assert_main(SHA)
 
+    def test_main_lookup_stays_small_for_large_commit_patch(self):
+        response = Mock()
+        response.status = 200
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        def opened(request, **kwargs):
+            if request.full_url.endswith('/git/ref/heads/main'):
+                body = json.dumps({'ref': 'refs/heads/main', 'object': {'sha': SHA, 'type': 'commit'}}).encode()
+            else:
+                body = json.dumps({'sha': SHA, 'files': [{'patch': 'x' * 70000}]}).encode()
+            response.read.side_effect = lambda size: body[:size]
+            return response
+        with patch.object(d.urllib.request, 'build_opener') as build:
+            build.return_value.open.side_effect = opened
+            d.assert_main(SHA)
+            self.assertTrue(build.return_value.open.call_args.args[0].full_url.endswith('/git/ref/heads/main'))
+
     def test_network_download_bound_and_no_proxy(self):
         response = Mock()
         response.status = 200
