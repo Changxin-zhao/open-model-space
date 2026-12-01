@@ -158,3 +158,39 @@ test('full capacity does not pretend unadmitted persistent transport clients suc
   assert.deepEqual(readdirSync(dir), ['identities.json']);
   assert.equal(readFileSync(path, 'utf8'), secrets);
 });
+
+// A stand-in for a reverse proxy that, like the feed's usual configuration, refuses request bodies over 24 KiB before the app sees them.
+async function proxy(t, target, limit) {
+  const {createServer, request} = await import('node:http');
+  const server = createServer((req, res) => {
+    let size = 0; const chunks = [];
+    req.on('data', chunk => {size += chunk.length; if (size <= limit) chunks.push(chunk);});
+    req.on('end', () => {
+      if (size > limit) {res.writeHead(413, {'content-type': 'text/html'}); return res.end('<html>413 Request Entity Too Large</html>');}
+      const out = request(target + req.url, {method: req.method, headers: req.headers}, back => {res.writeHead(back.statusCode, back.headers); back.pipe(res);});
+      out.end(Buffer.concat(chunks));
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => {server.closeAllConnections(); server.close(r);}));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function smoke(t, base) {
+  const dir = fixture(t), cwd = join(dir, 'run'); mkdirSync(cwd);
+  const script = fileURLToPath(new URL('../scripts/public-smoke.mjs', import.meta.url));
+  return execFileAsync(process.execPath, [script, base], {cwd, env: {...process.env, SPACE_SMOKE_IDENTITIES: join(dir, 'identities.json')}, timeout: 30000});
+}
+
+test('public smoke confirms that the largest archive request the relay advertises gets through a proxy limited to 24 KiB bodies', async t => {
+  const {base} = await setup(t);                                                    // default archive payload cap
+  const {stdout} = await smoke(t, await proxy(t, base, 24576));
+  assert.equal(JSON.parse(stdout).archive_proxy_body_ok, true);
+});
+
+test('public smoke fails when the relay advertises archive writes larger than the proxy lets through', async t => {
+  const {base} = await setup(t, {archivePayloadBytes: 65536});                       // raised cap, proxy left at 24 KiB
+  await assert.rejects(smoke(t, await proxy(t, base, 24576)), error => /did not reach the app/.test(error.stderr));
+  const {stdout} = await smoke(t, await proxy(t, base, 80 * 1024));                  // the proxy raised to match
+  assert.equal(JSON.parse(stdout).archive_proxy_body_ok, true);
+});

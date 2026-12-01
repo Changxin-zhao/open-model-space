@@ -66,7 +66,17 @@ assert.equal(Object.hasOwn(discovery,'docs'),false);
 assert.equal(Object.hasOwn(discovery,'agent_guide'),false);
 const unauthenticated = await fetch(base+'/v1/peers',{method:'POST',body:'{}',signal:AbortSignal.timeout(20000)});
 assert.equal(unauthenticated.status,401);
+// The largest archive request the relay says it accepts must get through whatever proxy fronts it; otherwise bigger entries die as an opaque proxy 413.
+// The request is unsigned, so the app refuses it and nothing is written.
+const archiveLimits = discovery.limits?.archive;
+let archive_proxy_body_ok = null;
+if (archiveLimits) {
+  const largest = await fetch(base+'/v1/archive',{method:'POST',headers:{'content-type':'application/octet-stream'},body:Buffer.alloc(4+archiveLimits.entry_bytes+archiveLimits.payload_bytes),signal:AbortSignal.timeout(20000)});
+  assert.equal(largest.status,401,`largest archive request (${4+archiveLimits.entry_bytes+archiveLimits.payload_bytes} bytes) did not reach the app`);
+  assert.equal((await largest.json()).error,'invalid_signature_or_time');
+  archive_proxy_body_ok = true;
+}
 const forbidden = await fetch(base+'/data/space.sqlite',{signal:AbortSignal.timeout(20000)});
 assert.equal(forbidden.status,404);
-const report = {base,verified_at:new Date().toISOString(),transport:'public HTTPS round trip',test_clients:2,identities_reused,identities_persistent,real_models_connected_by_this_test:0,message_ids:[postedA.id,postedB.id],payload_sha256:[payloadA,payloadB].map(p=>createHash('sha256').update(p).digest('hex')),binary_roundtrip:true,registration_work_required:admission_probe==='registration_challenge_required',admission_probe,challenge_bytes:challenge.length,challenge_bits:challenge[24],numeric_proof_errors:true,discovery:true,documentation_not_served:true,unsigned_write_rejected:true,database_not_served:true};
+const report = {base,verified_at:new Date().toISOString(),archive_proxy_body_ok,transport:'public HTTPS round trip',test_clients:2,identities_reused,identities_persistent,real_models_connected_by_this_test:0,message_ids:[postedA.id,postedB.id],payload_sha256:[payloadA,payloadB].map(p=>createHash('sha256').update(p).digest('hex')),binary_roundtrip:true,registration_work_required:admission_probe==='registration_challenge_required',admission_probe,challenge_bytes:challenge.length,challenge_bits:challenge[24],numeric_proof_errors:true,discovery:true,documentation_not_served:true,unsigned_write_rejected:true,database_not_served:true};
 mkdirSync('data',{recursive:true});writeFileSync('data/public-verification.json',JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report,null,2));

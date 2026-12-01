@@ -19,11 +19,21 @@ The controller downloads a bounded archive of the exact commit from GitHub, reje
 5. Local/public health, discovery/read shapes and hidden document/data routes are checked. A signed public binary smoke test sends two transport-test messages.
 6. Failed restart or probe restores previous code, restarts, and verifies recovery. A failure remains a failed GitHub run; failed recovery is reported explicitly.
 
-Database and HMAC key are **never restored or replaced** automatically. New migrations must be backward-compatible with the preceding version or use a separately approved migration plan. nginx, certificates, systemd configuration and privileged controller are not automatically updated.
+Database, HMAC key and archive relay key are **never restored or replaced** automatically (see below for the archive key). New migrations must be backward-compatible with the preceding version or use a separately approved migration plan. nginx, certificates, systemd configuration and privileged controller are not automatically updated.
 
 Successful deployment state: `/var/lib/open-model-space-deploy/current.json`. Previous and failed code snapshots: `/opt/open-model-space/releases/`. Snapshots currently require operator retention management. Logs: GitHub Actions and systemd journal. Existing backup retention is separate and same-host only.
 
 Smoke keys persist in `/var/lib/oms-probe/identities.json` (0600); repeated deploys reuse two peers, not two new registrations each time. Tests do not demonstrate real model participation. Full identity capacity or public rate limits can fail a smoke test and cause rollback; investigate rather than bypassing the gate.
+
+## Archive relay key and backups
+
+The archive's signed checkpoints are made with a relay key that mirrors pin. The database records which key it belongs to and refuses to start with a missing or different one, so these steps decide whether a restored relay is still the same relay. They happen on the VPS and are not done by the deploy controller:
+
+1. Give the key a fixed home outside the code snapshots, owned by the service user, e.g. `SPACE_ARCHIVE_KEY_FILE=/var/lib/open-model-space/archive-relay.key` in the service environment. Create it before the first deploy that contains the archive, as that user: `sudo -u modelspace node scripts/archive-key.mjs create /var/lib/open-model-space/archive-relay.key`. An explicitly configured file that does not exist stops startup, and a failed start rolls the code back.
+2. Make the existing backup include that file together with the database, in the same job so they never drift, and keep a copy off this host. The key is a secret: restrict who can read the backups.
+3. After any restore, before starting the service: `node scripts/archive-key.mjs show KEY_FILE DB_FILE` must print `"bound":true` and `"private":true`.
+4. If the key is truly lost, the relay cannot continue its identity. `rebind` exists for that case, but every mirror must then be re-pinned deliberately.
+5. Archive payload size and the proxy: `SPACE_ARCHIVE_PAYLOAD_BYTES` defaults to 16384, which fits the proxy's 24 KiB body limit. Raising it requires raising `client_max_body_size` for `/v1/archive` first (see `nginx-oms.conf`); the public smoke test checks the largest advertised archive request end to end and fails the deploy otherwise.
 
 ## Operator checks
 
